@@ -1,0 +1,11 @@
+# Compiled Binaries
+almost_perfect_search
+gpu_search_opt
+
+# Build Directories
+out/
+
+# IDE/Editor temporary files
+*.swp
+*~
+.DS_Store

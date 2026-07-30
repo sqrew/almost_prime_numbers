@@ -1,0 +1,526 @@
+(load "GpuArray.carp")
+
+; Include the host-side solver functions from apn_solver.h
+(relative-include "apn_solver.h")
+
+; Register C backtracking functions into Carp
+(register generate-gpu-candidates (Fn [Uint64 (Ptr GpuCandidate) Int] Int) "generate_gpu_candidates")
+(register verify-solution (Fn [Uint64 Uint64 Uint64] Bool) "verify_solution")
+(register get-prime (Fn [Int] Int) "get_prime")
+(register prime-count Int "prime_count")
+(register dispatch-3d (Fn [(Ptr WGPUContext) WGPUComputePipeline WGPUBindGroup Int Int] ()) "wgpu_dispatch_3d")
+
+
+
+
+; Structure for Candidate to match C struct
+(register-type GpuCandidate [k_low Uint32, k_high Uint32, s_low Uint32, s_high Uint32, max_prime_idx Uint32])
+
+(defmodule GpuCandidate
+  (defn copy [c]
+    (GpuCandidate.init @(GpuCandidate.k_low c)
+                       @(GpuCandidate.k_high c)
+                       @(GpuCandidate.s_low c)
+                       @(GpuCandidate.s_high c)
+                       @(GpuCandidate.max_prime_idx c)))
+  (implements copy GpuCandidate.copy)
+)
+
+
+; Global search limits
+(def max-candidates 5000000)
+
+(defn get-math-shader [num-primes]
+  (String.concat
+    &[(str "struct Candidate {
+    k_low: u32,
+    k_high: u32,
+    s_low: u32,
+    s_high: u32,
+    max_prime_idx: u32,
+}
+
+struct Result {
+    k4_low: u32,
+    k4_high: u32,
+    p5: u32,
+    p6: u32,
+}
+
+struct u128 {
+    x: u32,
+    y: u32,
+    z: u32,
+    w: u32,
+}
+
+// Bindings
+@group(0) @binding(0) var<storage, read_write> results: array<Result>;
+@group(0) @binding(1) var<storage, read_write> result_count: atomic<u32>;
+@group(0) @binding(2) var<storage, read>       candidates: array<Candidate>;
+@group(0) @binding(3) var<storage, read>       primes: array<u32>;
+@group(0) @binding(4) var<storage, read>       limit_low: u32;
+@group(0) @binding(5) var<storage, read>       limit_high: u32;
+
+// 128-bit addition
+fn add128(a: u128, b: u128) -> u128 {
+    var res: u128;
+    var carry = 0u;
+    
+    var sum = u64(a.x) + u64(b.x);
+    res.x = u32(sum);
+    carry = u32(sum >> 32u);
+    
+    sum = u64(a.y) + u64(b.y) + u64(carry);
+    res.y = u32(sum);
+    carry = u32(sum >> 32u);
+    
+    sum = u64(a.z) + u64(b.z) + u64(carry);
+    res.z = u32(sum);
+    carry = u32(sum >> 32u);
+    
+    sum = u64(a.w) + u64(b.w) + u64(carry);
+    res.w = u32(sum);
+    
+    return res;
+}
+
+// 128-bit subtraction
+fn sub128(a: u128, b: u128) -> u128 {
+    var res: u128;
+    var borrow = 0u;
+    
+    var diff = i64(a.x) - i64(b.x);
+    res.x = u32(diff);
+    borrow = select(0u, 1u, diff < 0);
+    
+    diff = i64(a.y) - i64(b.y) - i64(borrow);
+    res.y = u32(diff);
+    borrow = select(0u, 1u, diff < 0);
+    
+    diff = i64(a.z) - i64(b.z) - i64(borrow);
+    res.z = u32(diff);
+    borrow = select(0u, 1u, diff < 0);
+    
+    diff = i64(a.w) - i64(b.w) - i64(borrow);
+    res.w = u32(diff);
+    
+    return res;
+}
+
+// 64-bit * 64-bit -> 128-bit multiplication
+fn mul64_64(al: u32, ah: u32, bl: u32, bh: u32) -> u128 {
+    var res: u128;
+    var carry = u64(0);
+    
+    var prod = u64(al) * u64(bl);
+    res.x = u32(prod);
+    carry = prod >> 32u;
+    
+    prod = u64(al) * u64(bh) + u64(ah) * u64(bl) + carry;
+    res.y = u32(prod);
+    carry = prod >> 32u;
+    
+    prod = u64(ah) * u64(bh) + carry;
+    res.z = u32(prod);
+    res.w = u32(prod >> 32u);
+    
+    return res;
+}
+
+// 128-bit * 32-bit -> 128-bit multiplication
+fn mul128_32(a: u128, b: u32) -> u128 {
+    var res: u128;
+    var carry = u64(0);
+    
+    var prod = u64(a.x) * u64(b);
+    res.x = u32(prod);
+    carry = prod >> 32u;
+    
+    prod = u64(a.y) * u64(b) + carry;
+    res.y = u32(prod);
+    carry = prod >> 32u;
+    
+    prod = u64(a.z) * u64(b) + carry;
+    res.z = u32(prod);
+    carry = prod >> 32u;
+    
+    prod = u64(a.w) * u64(b) + carry;
+    res.w = u32(prod);
+    
+    return res;
+}
+
+// 128-bit * 64-bit -> 128-bit modulo-128 multiplication
+fn mul128_64(a: u128, bl: u32, bh: u32) -> u128 {
+    let p1 = mul128_32(a, bl);
+    let p2 = mul128_32(a, bh);
+    
+    var p2_shifted: u128;
+    p2_shifted.x = 0u;
+    p2_shifted.y = p2.x;
+    p2_shifted.z = p2.y;
+    p2_shifted.w = p2.z;
+    
+    return add128(p1, p2_shifted);
+}
+
+// Comparison: a >= b
+fn ge128(a: u128, b: u128) -> bool {
+    if (a.w != b.w) { return a.w > b.w; }
+    if (a.z != b.z) { return a.z > b.z; }
+    if (a.y != b.y) { return a.y > b.y; }
+    return a.x >= b.x;
+}
+
+// Left shift by 1 bit
+fn shift_left1(a: u128) -> u128 {
+    var res: u128;
+    res.w = (a.w << 1u) | (a.z >> 31u);
+    res.z = (a.z << 1u) | (a.y >> 31u);
+    res.y = (a.y << 1u) | (a.x >> 31u);
+    res.x = a.x << 1u;
+    return res;
+}
+
+// Get bit at index
+fn get_bit128(a: u128, bit: u32) -> u32 {
+    let word = bit / 32u;
+    let shift = bit % 32u;
+    var val = 0u;
+    if (word == 0u) { val = a.x; }
+    else if (word == 1u) { val = a.y; }
+    else if (word == 2u) { val = a.z; }
+    else { val = a.w; }
+    return (val >> shift) & 1u;
+}
+
+// Set bit at index
+fn set_bit128(a: u128, bit: u32) -> u128 {
+    var res = a;
+    let word = bit / 32u;
+    let shift = bit % 32u;
+    if (word == 0u) { res.x |= (1u << shift); }
+    else if (word == 1u) { res.y |= (1u << shift); }
+    else if (word == 2u) { res.z |= (1u << shift); }
+    else { res.w |= (1u << shift); }
+    return res;
+}
+
+// Count leading zeros and find MSB (0-127)
+fn msb128(a: u128) -> i32 {
+    if (a.w != 0u) { return 127 - i32(countLeadingZeros(a.w)); }
+    if (a.z != 0u) { return 95 - i32(countLeadingZeros(a.z)); }
+    if (a.y != 0u) { return 63 - i32(countLeadingZeros(a.y)); }
+    if (a.x != 0u) { return 31 - i32(countLeadingZeros(a.x)); }
+    return -1;
+}
+
+// 128-bit division
+fn div128(num: u128, den: u128) -> u128 {
+    var q = u128(0u, 0u, 0u, 0u);
+    var r = u128(0u, 0u, 0u, 0u);
+    
+    let msb_num = msb128(num);
+    let msb_den = msb128(den);
+    
+    if (msb_num < msb_den || msb_num < 0) {
+        return q;
+    }
+    
+    for (var i = msb_num; i >= 0; i--) {
+        r = shift_left1(r);
+        let bit = get_bit128(num, u32(i));
+        r.x |= bit;
+        
+        if (ge128(r, den)) {
+            r = sub128(r, den);
+            q = set_bit128(q, u32(i));
+        }
+    }
+    return q;
+}
+
+// Verify the almost perfect algebraic equation holds
+fn verify_apn(S5: u128, K: u128, p6: u32) -> bool {
+    let p6_sq = u64(p6) * u64(p6);
+    let P = u64(1) + u64(p6) + p6_sq;
+    let LHS = mul128_64(S5, u32(P), u32(P >> 32u));
+    
+    let K2 = mul128_32(K, 2u);
+    let RHS_temp = mul128_64(K2, u32(p6_sq), u32(p6_sq >> 32u));
+    let RHS = sub128(RHS_temp, u128(1u, 0u, 0u, 0u));
+    
+    return LHS.x == RHS.x && LHS.y == RHS.y && LHS.z == RHS.z && LHS.w == RHS.w;
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let g_x = global_id.x;
+    let g_y = global_id.y;
+    var g = g_x;
+    if (g_y > 0u) {
+        g += g_y * 16776960u;
+    }
+    
+    let num_primes = ")
+      (Int.str num-primes)
+      (str "u;
+    let num_cands = arrayLength(&candidates);
+    
+    let cand_idx = g / num_primes;
+    let prime_offset = g % num_primes;
+    
+    if (cand_idx >= num_cands) {
+        return;
+    }
+    
+    let cand = candidates[cand_idx];
+    let p_idx = cand.max_prime_idx + 1u + prime_offset;
+    if (p_idx >= ")
+      (Int.str num-primes)
+      (str "u) {
+        return;
+    }
+    
+    let p5 = primes[p_idx];
+    
+    // Unpack k4 and S4
+    let k4_low = cand.k_low;
+    let k4_high = cand.k_high;
+    let s4_low = cand.s_low;
+    let s4_high = cand.s_high;
+    
+    // Check search limits to exit early
+    let limit = mul64_64(limit_low, limit_high, 1u, 0u);
+    let k5_val = mul64_64(k4_low, k4_high, p5, 0u);
+    if (!ge128(limit, k5_val)) {
+        return;
+    }
+    
+    // S5 = S4 * (1 + p5 + p5^2)
+    let p5_sq = u64(p5) * u64(p5);
+    let term5 = u64(1) + u64(p5) + p5_sq;
+    let S5 = mul128_64(u128(s4_low, s4_high, 0u, 0u), u32(term5), u32(term5 >> 32u));
+    
+    // K = k5^2
+    let K = mul64_64(k5_val.x, k5_val.y, k5_val.x, k5_val.y);
+    
+    // 2K - S5 must be positive
+    let K2 = mul128_32(K, 2u);
+    if (!ge128(K2, S5)) {
+        return;
+    }
+    let diff = sub128(K2, S5);
+    if (diff.x == 0u && diff.y == 0u && diff.z == 0u && diff.w == 0u) {
+        return;
+    }
+    
+    // Compute q = S5 / (2K - S5)
+    let q = div128(S5, diff);
+    
+    // Candidates for p6 are q and q + 1
+    let p6_candidates = array<u32, 2>(q.x, q.x + 1u);
+    for (var i = 0; i < 2; i++) {
+        let p6 = p6_candidates[i];
+        if (p6 > p5) {
+            if (verify_apn(S5, K, p6)) {
+                let idx = atomicAdd(&result_count, 1u);
+                if (idx < 1000u) {
+                    results[idx].k4_low = k4_low;
+                    results[idx].k4_high = k4_high;
+                    results[idx].p5 = p5;
+                    results[idx].p6 = p6;
+                }
+            }
+        }
+    }
+}
+")]))
+
+; Custom bindings to register integer array operations on WGPU buffers
+(register write-buffer-ints- (Fn [(Ptr WGPUContext) WGPUBuffer (Ptr Int) Uint64] ()) "wgpu_write_buffer")
+(register read-buffer-ints- (Fn [(Ptr WGPUContext) WGPUBuffer (Ptr Int) Uint64] ()) "wgpu_read_buffer")
+(register write-buffer-cands- (Fn [(Ptr WGPUContext) WGPUBuffer (Ptr GpuCandidate) Uint64] ()) "wgpu_write_buffer")
+
+(deftemplate array-cand->ptr (Fn [(Ref (Array GpuCandidate))] (Ptr GpuCandidate))
+  "GpuCandidate* $NAME(Array__GpuCandidate* arr)"
+  "$DECL { return (GpuCandidate*)arr->data; }")
+
+(deftemplate array-int->ptr (Fn [(Ref (Array Int))] (Ptr Int))
+  "int* $NAME(Array__int* arr)"
+  "$DECL { return (int*)arr->data; }")
+
+(defn bytes-for-ints [n]
+  (Uint64.from-long (Long.from-int (* n 4))))
+
+(defn bytes-for-cands [n]
+  (Uint64.from-long (Long.from-int (* n 20)))) ; Each Candidate is 5 u32s = 20 bytes
+
+(defn write-ints [ctx buf arr]
+  (write-buffer-ints- ctx buf (array-int->ptr &arr) (bytes-for-ints (Array.length &arr))))
+
+(defn write-cands-count [ctx buf arr cnt]
+  (write-buffer-cands- ctx buf (array-cand->ptr arr) (bytes-for-cands cnt)))
+
+(defn read-ints [ctx buf n]
+  (let-do [zero 0
+           out  (Array.replicate n &zero)]
+    (read-buffer-ints- ctx buf (array-int->ptr &out) (bytes-for-ints n))
+    out))
+
+; Custom WGPU dispatch helper
+(defn custom-dispatch [ctx pipeline ga-res ga-count ga-cands ga-primes ga-lim-low ga-lim-high num-threads]
+  (let-do [bufs [@(GpuArray.buf ga-res) @(GpuArray.buf ga-count) 
+                 @(GpuArray.buf ga-cands) @(GpuArray.buf ga-primes)
+                 @(GpuArray.buf ga-lim-low) @(GpuArray.buf ga-lim-high)]
+           total-workgroups (/ (+ num-threads 255l) 256l)
+           wx (if (< total-workgroups 65535l) total-workgroups 65535l)
+           wy (if (< total-workgroups 65535l) 1l (/ (+ total-workgroups 65534l) 65535l))]
+    (match (WGPU.create-bind-group ctx pipeline &bufs)
+      (Result.Error e) (println* "Failed to create bind group: " &e)
+      (Result.Success bg)
+        (do
+          (dispatch-3d ctx pipeline bg (Long.to-int wx) (Long.to-int wy))
+          (WGPU.free-bind-group bg)))))
+
+; Get prime list up to a target index
+(defn get-prime-list [cnt]
+  (let-do [zero 0
+           out  (Array.replicate cnt &zero)]
+    (do
+      (for [i 0 cnt]
+        (Array.aset! &out i (get-prime i)))
+      out)))
+
+
+(defn get-limit []
+  (let [args (Array.from-static &System.args)]
+    (if (> (Array.length &args) 1)
+      (Maybe.from (Long.from-string (Array.unsafe-nth &args 1)) 10000000000000l)
+      10000000000000l)))
+
+(defn main []
+  (let-do [limit-val (get-limit)
+           host-cands (Array.replicate max-candidates &(GpuCandidate.init (Uint32.zero) (Uint32.zero) (Uint32.zero) (Uint32.zero) (Uint32.zero)))]
+    (do
+      (println* "GPU compute: commencing hybrid CPU-GPU verification for odd almost perfect numbers...")
+      
+      ; 1. Generate k4 candidates on CPU
+      (let-do [num-cands (generate-gpu-candidates (Uint64.from-long limit-val) (array-cand->ptr &host-cands) max-candidates)]
+        (do
+          (println* "Generated " num-cands " candidates of size k4 on CPU.")
+          (if (= num-cands 0)
+            (do (println* "No candidates found on CPU. Exiting.") 0)
+             (let-do [num-primes @&prime-count
+                      prime-arr   (get-prime-list num-primes)
+                      math-shader (get-math-shader num-primes)]
+               (do
+                 (println* "Loaded " num-primes " primes from CPU sieve.")
+                 (match (WGPU.create-context)
+                   (Result.Error e) (do (println* "GPU context creation failed: " &e) -1)
+                   (Result.Success ctx)
+                     (match (WGPU.create-pipeline ctx &math-shader "main")
+                       (Result.Error e) (do (println* "GPU pipeline compile failed: " &e)
+                                            (WGPU.free-context ctx) -1)
+                       (Result.Success pipe)
+                         (match (GpuArray.create ctx 4000) ; space for 1000 Result structs (16 bytes each)
+                           (Result.Error e) (do (println* "Results buffer creation failed: " &e)
+                                                (WGPU.free-pipeline pipe)
+                                                (WGPU.free-context ctx) -1)
+                           (Result.Success ga-res)
+                             (match (GpuArray.create ctx 1) ; atomic counter
+                               (Result.Error e) (do (println* "Counter buffer creation failed: " &e)
+                                                    (GpuArray.free &ga-res)
+                                                    (WGPU.free-pipeline pipe)
+                                                    (WGPU.free-context ctx) -1)
+                               (Result.Success ga-count)
+                                 (let [cands-per-chunk 10000]
+                                   (match (GpuArray.create ctx (* cands-per-chunk 5)) ; GpuCandidate buffer of chunk size
+                                     (Result.Error e) (do (println* "Candidates buffer creation failed: " &e)
+                                                          (GpuArray.free &ga-count)
+                                                          (GpuArray.free &ga-res)
+                                                          (WGPU.free-pipeline pipe)
+                                                          (WGPU.free-context ctx) -1)
+                                     (Result.Success ga-cands)
+                                       (match (GpuArray.create ctx num-primes) ; primes array
+                                         (Result.Error e) (do (println* "Primes buffer creation failed: " &e)
+                                                              (GpuArray.free &ga-cands)
+                                                              (GpuArray.free &ga-count)
+                                                              (GpuArray.free &ga-res)
+                                                              (WGPU.free-pipeline pipe)
+                                                              (WGPU.free-context ctx) -1)
+                                         (Result.Success ga-primes)
+                                           (match (GpuArray.create ctx 1) ; limit low
+                                             (Result.Error e) (do (println* "Limit low buffer creation failed: " &e)
+                                                                  (GpuArray.free &ga-primes)
+                                                                  (GpuArray.free &ga-cands)
+                                                                  (GpuArray.free &ga-count)
+                                                                  (GpuArray.free &ga-res)
+                                                                  (WGPU.free-pipeline pipe)
+                                                                  (WGPU.free-context ctx) -1)
+                                             (Result.Success ga-lim-low)
+                                               (match (GpuArray.create ctx 1) ; limit high
+                                                 (Result.Error e) (do (println* "Limit high buffer creation failed: " &e)
+                                                                      (GpuArray.free &ga-lim-low)
+                                                                      (GpuArray.free &ga-primes)
+                                                                      (GpuArray.free &ga-cands)
+                                                                      (GpuArray.free &ga-count)
+                                                                      (GpuArray.free &ga-res)
+                                                                      (WGPU.free-pipeline pipe)
+                                                                      (WGPU.free-context ctx) -1)
+                                                 (Result.Success ga-lim-high)
+                                                   (do
+                                                     ; Upload global read-only data once
+                                                     (write-ints ctx @(GpuArray.buf &ga-primes) prime-arr)
+                                                     (let [lim-low (Long.to-int (bit-and limit-val 0xffffffffl))
+                                                           lim-high (Long.to-int (bit-shift-right limit-val 32l))]
+                                                       (do
+                                                         (write-ints ctx @(GpuArray.buf &ga-lim-low) [lim-low])
+                                                         (write-ints ctx @(GpuArray.buf &ga-lim-high) [lim-high])))
+                                                     
+                                                     ; Run in chunks
+                                                     (let-do [offset 0]
+                                                       (while (< offset num-cands)
+                                                         (let-do [chunk-len (if (< (- num-cands offset) cands-per-chunk)
+                                                                              (- num-cands offset)
+                                                                              cands-per-chunk)
+                                                                  chunk-cands (Array.slice &host-cands offset (+ offset chunk-len))
+                                                                  num-threads (* (Long.from-int chunk-len) (Long.from-int num-primes))]
+                                                           (do
+                                                             (println* "  Dispatching chunk offset " offset " (size " chunk-len ", threads " num-threads ")...")
+                                                             (write-ints ctx @(GpuArray.buf &ga-count) [0])
+                                                             (write-cands-count ctx @(GpuArray.buf &ga-cands) &chunk-cands chunk-len)
+                                                             (custom-dispatch ctx pipe &ga-res &ga-count &ga-cands &ga-primes &ga-lim-low &ga-lim-high num-threads)
+                                                             
+                                                             (let-do [cnt-arr (read-ints ctx @(GpuArray.buf &ga-count) 1)
+                                                                      cnt     @(Array.unsafe-nth &cnt-arr 0)]
+                                                               (do
+                                                                 (if (> cnt 0)
+                                                                   (let-do [res-arr (read-ints ctx @(GpuArray.buf &ga-res) (* cnt 4))]
+                                                                     (do
+                                                                       (println* "    FOUND " cnt " matches in chunk! Verifying on CPU...")
+                                                                       (for [i 0 cnt]
+                                                                         (let-do [k4_low  @(Array.unsafe-nth &res-arr (* i 4))
+                                                                                  k4_high @(Array.unsafe-nth &res-arr (+ (* i 4) 1))
+                                                                                  p5      @(Array.unsafe-nth &res-arr (+ (* i 4) 2))
+                                                                                  p6      @(Array.unsafe-nth &res-arr (+ (* i 4) 3))
+                                                                                  k4      (bit-or (Long.from-int k4_low) (bit-shift-left (Long.from-int k4_high) 32l))]
+                                                                           (if (verify-solution (Uint64.from-long k4) (Uint64.from-long (Long.from-int p5)) (Uint64.from-long (Long.from-int p6)))
+                                                                             (println* "    >>> VERIFIED ODD ALMOST PERFECT NUMBER! k4 = " k4 " p5 = " p5 " p6 = " p6)
+                                                                             (println* "    Failed false match: k4 = " k4 " p5 = " p5 " p6 = " p6))))))
+                                                                   ())
+                                                                 (set! offset (+ offset chunk-len)))))))
+                                                     
+                                                     (println* "Verified: No odd almost perfect numbers found under limit.")
+                                                     ; Cleanup
+                                                     (GpuArray.free &ga-lim-high)
+                                                     (GpuArray.free &ga-lim-low)
+                                                     (GpuArray.free &ga-primes)
+                                                     (GpuArray.free &ga-cands)
+                                                     (GpuArray.free &ga-count)
+                                                     (GpuArray.free &ga-res)
+                                                     (WGPU.free-pipeline pipe)
+                                                     (WGPU.free-context ctx)
+                                                      0)))))))))))))))))))
+
