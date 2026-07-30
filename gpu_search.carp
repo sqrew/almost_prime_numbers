@@ -28,7 +28,7 @@
 
 
 ; Global search limits
-(def max-candidates 5000000)
+(def max-candidates 10000000)
 
 (defn get-math-shader [num-primes]
   (String.concat
@@ -276,8 +276,10 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
     
     let cand = candidates[cand_idx];
-    let p_idx = cand.max_prime_idx + 1u + prime_offset;
-    if (p_idx >= ")
+    let start_p_idx = cand.max_prime_idx & 0xffffu;
+    let max_p_idx = cand.max_prime_idx >> 16u;
+    let p_idx = start_p_idx + 1u + prime_offset;
+    if (p_idx > max_p_idx || p_idx >= ")
       (Int.str num-primes)
       (str "u) {
         return;
@@ -316,6 +318,12 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
     
+    // Optimization: If diff (2K - S5) >= 2^64, then q = S5 / diff is tiny (< 1)
+    // and cannot yield a valid prime p6 > p5 (since p5 >= 3). Exit early!
+    if (diff.z != 0u || diff.w != 0u) {
+        return;
+    }
+    
     // Compute q = S5 / (2K - S5)
     let q = div128(S5, diff);
     
@@ -347,6 +355,11 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
   "GpuCandidate* $NAME(Array__GpuCandidate* arr)"
   "$DECL { return (GpuCandidate*)arr->data; }")
 
+(deftemplate array-cand-offset->ptr (Fn [(Ref (Array GpuCandidate)) Int] (Ptr GpuCandidate))
+  "GpuCandidate* $NAME(Array__GpuCandidate* arr, int offset)"
+  "$DECL { return ((GpuCandidate*)arr->data) + offset; }")
+
+
 (deftemplate array-int->ptr (Fn [(Ref (Array Int))] (Ptr Int))
   "int* $NAME(Array__int* arr)"
   "$DECL { return (int*)arr->data; }")
@@ -362,6 +375,10 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
 (defn write-cands-count [ctx buf arr cnt]
   (write-buffer-cands- ctx buf (array-cand->ptr arr) (bytes-for-cands cnt)))
+
+(defn write-cands-count-offset [ctx buf arr offset cnt]
+  (write-buffer-cands- ctx buf (array-cand-offset->ptr arr offset) (bytes-for-cands cnt)))
+
 
 (defn read-ints [ctx buf n]
   (let-do [zero 0
@@ -485,12 +502,11 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                                                          (let-do [chunk-len (if (< (- num-cands offset) cands-per-chunk)
                                                                               (- num-cands offset)
                                                                               cands-per-chunk)
-                                                                  chunk-cands (Array.slice &host-cands offset (+ offset chunk-len))
                                                                   num-threads (* (Long.from-int chunk-len) (Long.from-int num-primes))]
                                                            (do
                                                              (println* "  Dispatching chunk offset " offset " (size " chunk-len ", threads " num-threads ")...")
                                                              (write-ints ctx @(GpuArray.buf &ga-count) [0])
-                                                             (write-cands-count ctx @(GpuArray.buf &ga-cands) &chunk-cands chunk-len)
+                                                             (write-cands-count-offset ctx @(GpuArray.buf &ga-cands) &host-cands offset chunk-len)
                                                              (custom-dispatch ctx pipe &ga-res &ga-count &ga-cands &ga-primes &ga-lim-low &ga-lim-high num-threads)
                                                              
                                                              (let-do [cnt-arr (read-ints ctx @(GpuArray.buf &ga-count) 1)
@@ -505,7 +521,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                                                                                   k4_high @(Array.unsafe-nth &res-arr (+ (* i 4) 1))
                                                                                   p5      @(Array.unsafe-nth &res-arr (+ (* i 4) 2))
                                                                                   p6      @(Array.unsafe-nth &res-arr (+ (* i 4) 3))
-                                                                                  k4      (bit-or (Long.from-int k4_low) (bit-shift-left (Long.from-int k4_high) 32l))]
+                                                                                  k4      (bit-or (bit-and (Long.from-int k4_low) 0xffffffffl) (bit-shift-left (Long.from-int k4_high) 32l))]
                                                                            (if (verify-solution (Uint64.from-long k4) (Uint64.from-long (Long.from-int p5)) (Uint64.from-long (Long.from-int p6)))
                                                                              (println* "    >>> VERIFIED ODD ALMOST PERFECT NUMBER! k4 = " k4 " p5 = " p5 " p6 = " p6)
                                                                              (println* "    Failed false match: k4 = " k4 " p5 = " p5 " p6 = " p6))))))

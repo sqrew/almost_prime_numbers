@@ -77,8 +77,8 @@ No odd almost perfect numbers found.
 
 ## 3. Performance Summary & Scaling
 
-| Engine | Search Boundary ($k$) | Threads/Candidates | Time (sec) | Effective Rate (checks/sec) | Speedup vs CPU |
-|:---|:---|:---|:---|:---|:---|
-| **CPU (OpenMP)** | $10^{11}$ | $8.31 \times 10^8$ | $95.3$ | $8.72 \times 10^6$ | $1.0\times$ (Baseline) |
-| **GPU (WebGPU)** | $10^{13}$ | $1.02 \times 10^{10}$ | $9.3$ | $1.10 \times 10^9$ | **$126\times$** |
-| **GPU (WebGPU)** | $10^{15}$ | $1.02 \times 10^{11}$ | $112.0$ | $9.18 \times 10^8$ | **$105\times$** |
+| Engine           | Search Boundary ($k$) | Threads/Candidates    | Time (sec) | Effective Rate (checks/sec) | Speedup vs CPU         |
+|:-----------------|:----------------------|:----------------------|:-----------|:----------------------------|:-----------------------|
+| **CPU (OpenMP)** | $10^{11}$             | $8.31 \times 10^8$    | $95.3$     | $8.72 \times 10^6$          | $1.0\times$ (Baseline) |
+| **GPU (WebGPU)** | $10^{13}$             | $1.02 \times 10^{10}$ | $9.3$      | $1.10 \times 10^9$          | **$126\times$**        |
+| **GPU (WebGPU)** | $10^{15}$             | $1.02 \times 10^{11}$ | $112.0$    | $9.18 \times 10^8$          | **$105\times$**        |

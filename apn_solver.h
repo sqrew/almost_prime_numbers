@@ -17,12 +17,12 @@ typedef struct {
 } GpuCandidate;
 
 // Standard prime sieve limit
-#define MAX_PRIMES 100000
+#define MAX_PRIMES 600000
 static uint32_t primes[MAX_PRIMES];
 static int prime_count = 0;
 
 static void init_primes() {
-    int limit = 1300000; // Over 100,000 primes
+    int limit = 8000000; // Sieve up to 8 million (approx 539,000 primes)
     bool* is_prime = (bool*)malloc(limit * sizeof(bool));
     for (int i = 0; i < limit; i++) is_prime[i] = true;
     is_prime[0] = is_prime[1] = false;
@@ -116,13 +116,25 @@ static void backtrack_k4(int prime_idx, uint64_t current_k, int distinct_factors
     if (cand_count >= max_cands_limit) return;
 
     if (distinct_factors == 4) {
-        // Pack candidate k4
+        // Calculate the maximum possible p5 index: 
+        // 1. limit_p5: k4 * p5^2 < limit => p5 < sqrt(limit / k4)
+        // 2. math_p5: if p5 > 3 * sigma(k4^2), then q = S5 / (2K - S5) < p5, so no solution exists.
+        uint64_t limit_p5 = (uint64_t)sqrt((double)(global_search_limit / current_k));
+        uint64_t math_p5 = 3 * sigma_k2;
+        uint64_t max_p5 = (limit_p5 < math_p5) ? limit_p5 : math_p5;
+        
+        int max_idx = prime_idx;
+        while (max_idx < prime_count && primes[max_idx] <= max_p5) {
+            max_idx++;
+        }
+        
         GpuCandidate c;
         c.k_low = (uint32_t)(current_k & 0xffffffffULL);
         c.k_high = (uint32_t)(current_k >> 32ULL);
         c.s_low = (uint32_t)(sigma_k2 & 0xffffffffULL);
         c.s_high = (uint32_t)(sigma_k2 >> 32ULL);
-        c.max_prime_idx = prime_idx - 1;
+        c.max_prime_idx = (uint32_t)(prime_idx - 1);
+        c.max_prime_idx |= (uint32_t)((max_idx - 1) << 16); // High 16-bits store max target prime index
         global_cands[cand_count++] = c;
         return;
     }
