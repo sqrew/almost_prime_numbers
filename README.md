@@ -1,6 +1,6 @@
 # Odd Almost Perfect Numbers GPU Searcher
 
-A high-performance hybrid CPU-GPU solver for **Odd Almost Perfect Numbers** ($\sigma(n) = 2n - 1$) up to $n < 10^{30}$, utilizing a custom backtracking CPU sieve combined with an emulated 128-bit WGSL compute engine.
+A high-performance hybrid CPU-GPU solver for **Odd Almost Perfect Numbers** ($\sigma(n) = 2n - 1$) up to $n < 4 \times 10^{36}$, utilizing a custom backtracking CPU sieve combined with a dynamic 128-bit / 256-bit WGSL compute engine.
 
 ---
 
@@ -17,7 +17,8 @@ An odd almost perfect number $n$ must be a perfect square: $n = k^2$, with $k$ h
    - Loops over $p_5$ from the prime table loaded in VRAM.
    - Calculates the final required prime factor $p_6$ in **$O(1)$** using a quadratic equation solver:
      $$p_6 \in \{ \lfloor q \rfloor, \lfloor q \rfloor + 1 \} \quad \text{where } q = \frac{\sigma(k_5^2)}{2k_5^2 - \sigma(k_5^2)}$$
-   - Emulates 128-bit unsigned integer arithmetic on 32-bit GPU registers to verify the algebraic identity modulo $2^{128}$.
+   - Dynamically compiles a **128-bit engine** (modulo $2^{128}$ using 32-bit registers for limits under $10^{18}$) or a **256-bit engine** (modulo $2^{256}$ using native 64-bit `u64` limbs for limits up to $10^{18}+$) at runtime to ensure maximum GPU compute occupancy.
+   - Emulates multi-limb modular arithmetic without performance penalties.
    - Dispatches threads using a 2D workgroup mapping to bypass WebGPU's 65,535 workgroup limit, chunking the candidate space to prevent GPU hangs (TDR resets).
 
 ---
