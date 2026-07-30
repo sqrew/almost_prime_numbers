@@ -28,7 +28,7 @@
 
 
 ; Global search limits
-(def max-candidates 10000000)
+(def max-candidates 30000000)
 
 (defn get-math-shader [num-primes]
   (String.concat

@@ -17,12 +17,12 @@ typedef struct {
 } GpuCandidate;
 
 // Standard prime sieve limit
-#define MAX_PRIMES 600000
+#define MAX_PRIMES 700000
 static uint32_t primes[MAX_PRIMES];
 static int prime_count = 0;
 
 static void init_primes() {
-    int limit = 8000000; // Sieve up to 8 million (approx 539,000 primes)
+    int limit = 10000000; // Sieve up to 10 million (approx 664,000 primes)
     bool* is_prime = (bool*)malloc(limit * sizeof(bool));
     for (int i = 0; i < limit; i++) is_prime[i] = true;
     is_prime[0] = is_prime[1] = false;
